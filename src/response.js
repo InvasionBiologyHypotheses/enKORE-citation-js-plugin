@@ -106,7 +106,9 @@ function collectAdditionalIds(entity, needed) {
 	return Object.keys(entity.claims)
 		.filter((prop) => prop in needed)
 		.flatMap((prop) =>
-			entity.claims[prop].map(({ value }) => value.id || value),
+			entity.claims[prop]
+				.filter(({ value }) => value)
+				.map(({ value }) => value.id || value),
 		);
 }
 
@@ -135,7 +137,7 @@ function completeResponse(entities, old) {
 	for (const id of old) {
 		const entity = entities[id];
 
-		if (!entity._needed) {
+		if (!entity || !entity._needed) {
 			continue;
 		}
 
@@ -146,6 +148,10 @@ function completeResponse(entities, old) {
 						continue;
 					}
 					claim.value = entities[claim.value];
+					if (!claim.value) {
+						// referenced entity missing from the response (deleted or redirected)
+						continue;
+					}
 					ids.push(...collectAdditionalIds(claim.value, entity._needed[prop]));
 				}
 			}
@@ -162,7 +168,7 @@ function simplifyEntities(entities) {
 	for (const id in entities) {
 		const claims = entities[id].claims;
 		if (claims.P348) {
-			simplified[id].claims["P348:all"] = simplify
+			simplified[id].claims["P348:all"] = wdk.simplify
 				.propertyClaims(claims.P348, {
 					...SIMPLIFY_OPTS,
 					keepNonTruthy: true,

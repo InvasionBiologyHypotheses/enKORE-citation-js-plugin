@@ -26,6 +26,34 @@ function getStatedAs(qualifiers) {
 }
 
 /**
+ * Parse a name string, falling back to a literal name when the parser
+ * cannot handle it (e.g. names made up only of separators).
+ *
+ * @access private
+ * @memberof module:@citation-js/plugin-wikidata.parsers.prop
+ * @param {String} name
+ * @return {Object} Name object
+ */
+function safeParseName(name) {
+	try {
+		return parseNameString(name);
+	} catch (error) {
+		// e.g. a no-break space followed by a space makes the name parser throw
+		const normalized = String(name).replace(/\s+/g, " ").trim();
+		try {
+			return parseNameString(normalized);
+		} catch (_) {
+			logger.warn(
+				"[plugin-wikidata]",
+				`Could not parse name ${JSON.stringify(name)}:`,
+				error.message,
+			);
+			return { literal: normalized };
+		}
+	}
+}
+
+/**
  * Get a single name
  *
  * @access private
@@ -38,7 +66,7 @@ function parseName({ value, qualifiers }) {
 	if (!name) {
 		name = typeof value === "string" ? value : getLabel(value);
 	}
-	name = name ? parseNameString(name) : { literal: name };
+	name = name ? safeParseName(name) : { literal: name };
 	const ordinal = qualifiers.P1545 ? parseInt(qualifiers.P1545[0]) : null;
 	if (ordinal !== null) {
 		name._ordinal = ordinal;
@@ -67,14 +95,16 @@ function parseNames(values) {
  * @return {String} Place name + country
  */
 function getPlace(value) {
-	const country = value.claims.P17[0].value;
+	const country = value.claims.P17?.[0]?.value;
+	if (!country || !country.claims) {
+		return getLabel(value);
+	}
 	// only short names that are not an instance of (P31) emoji flag seqs. (Q28840786)
-	const shortNames = country.claims.P1813.filter(
+	const shortNames = (country.claims.P1813 || []).filter(
 		({ qualifiers: { P31 } }) => !P31 || P31[0] !== "Q28840786",
 	);
-	return (
-		getLabel(value) + ", " + (shortNames[0] || country.claims.P1448[0]).value
-	);
+	const countryName = (shortNames[0] || country.claims.P1448?.[0])?.value;
+	return countryName ? getLabel(value) + ", " + countryName : getLabel(value);
 }
 
 /**
@@ -86,7 +116,7 @@ function getPlace(value) {
  * @return {String} Title
  */
 function getTitle(value) {
-	return value.claims.P1476 ? value.claims.P1476[0].value : getLabel(value);
+	return value.claims.P1476?.[0]?.value ?? getLabel(value);
 }
 
 function filterByPropertyEntity(
@@ -95,7 +125,7 @@ function filterByPropertyEntity(
 ) {
 	return data.filter(
 		(item) =>
-			item?.value?.claims?.[property]?.filter((y) => y.value.id == entity)
+			item?.value?.claims?.[property]?.filter((y) => y.value?.id == entity)
 				.length,
 	);
 }
