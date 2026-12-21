@@ -66,12 +66,9 @@ function parseName({ value, qualifiers }) {
 	if (!name) {
 		name = typeof value === "string" ? value : getLabel(value);
 	}
-	name = name ? safeParseName(name) : { literal: name };
+	const parsed = name ? safeParseName(name) : { literal: name };
 	const ordinal = qualifiers.P1545 ? parseInt(qualifiers.P1545[0]) : null;
-	if (ordinal !== null) {
-		name._ordinal = ordinal;
-	}
-	return name;
+	return ordinal !== null ? { ...parsed, _ordinal: ordinal } : parsed;
 }
 
 /**

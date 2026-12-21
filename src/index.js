@@ -210,11 +210,13 @@ const formats = {
 	"@wikidata/array+object": {
 		parse(responses) {
 			// merge results
-			return responses.reduce((combined, { success, entities }) => {
-				combined.success &= success;
-				Object.assign(combined.entities, entities);
-				return combined;
-			}, { success: 1, entities: {} });
+			return responses.reduce(
+				(combined, { success, entities }) => ({
+					success: combined.success & success,
+					entities: { ...combined.entities, ...entities },
+				}),
+				{ success: 1, entities: {} },
+			);
 		},
 		parseType: {
 			dataType: "Array",

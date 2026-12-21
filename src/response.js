@@ -92,19 +92,21 @@ const FETCH_ADDITIONAL = {
 };
 
 /**
+ * Ids of the entities that the claims of an entity point to, for the
+ * properties named in a fetch spec.
+ *
  * @memberof module:@citation-js/plugin-wikidata.parsers.response
  * @param {Object} entity
- * @param {Object} needed
+ * @param {Object|null} spec - properties to follow (see FETCH_ADDITIONAL)
  * @return {Array<String>}
  */
-function collectAdditionalIds(entity, needed) {
-	if (!needed) {
+function referencedIds(entity, spec) {
+	if (!spec || !entity) {
 		return [];
 	}
 
-	entity._needed = Object.assign(entity._needed || {}, needed);
 	return Object.keys(entity.claims)
-		.filter((prop) => prop in needed)
+		.filter((prop) => prop in spec)
 		.flatMap((prop) =>
 			entity.claims[prop]
 				.filter(({ value }) => value)
@@ -113,137 +115,142 @@ function collectAdditionalIds(entity, needed) {
 }
 
 /**
+ * One level further down: the (id, spec) pairs that are reachable from a
+ * list of (id, spec) pairs and still have something to fetch.
+ *
  * @memberof module:@citation-js/plugin-wikidata.parsers.response
- * @param {Object} entities
- * @param {Array<String>} old
- * @return {Array<String>} needed
+ * @param {Array<[String, Object]>} frontier
+ * @param {Object<String,Object>} cache
+ * @return {Array<[String, Object]>}
  */
-function completeResponse(entities, old) {
-	if (!old) {
-		const allIds = [];
-		for (const id in entities) {
-			const ids = collectAdditionalIds(entities[id], FETCH_ADDITIONAL);
-			for (const id of ids) {
-				if (!allIds.includes(id)) {
-					allIds.push(id);
-				}
-			}
-		}
-		return allIds;
-	}
-
-	const ids = [];
-
-	for (const id of old) {
-		const entity = entities[id];
-
-		if (!entity || !entity._needed) {
-			continue;
+function descend(frontier, cache) {
+	return frontier.flatMap(([id, spec]) => {
+		const entity = cache[id];
+		if (!entity) {
+			return [];
 		}
 
-		for (const prop in entity.claims) {
-			if (prop in entity._needed) {
-				for (const claim of entity.claims[prop]) {
-					if (claim.value && claim.value.id) {
-						continue;
-					}
-					claim.value = entities[claim.value];
-					if (!claim.value) {
-						// referenced entity missing from the response (deleted or redirected)
-						continue;
-					}
-					ids.push(...collectAdditionalIds(claim.value, entity._needed[prop]));
-				}
-			}
-		}
-
-		delete entity._needed;
-	}
-
-	return ids;
+		return Object.keys(entity.claims)
+			.filter((prop) => prop in spec && spec[prop])
+			.flatMap((prop) =>
+				entity.claims[prop]
+					.filter(({ value }) => value)
+					.map(({ value }) => [value.id || value, spec[prop]]),
+			);
+	});
 }
 
+/**
+ * Ids of a frontier that still have to be fetched, without duplicates.
+ *
+ * @memberof module:@citation-js/plugin-wikidata.parsers.response
+ * @param {Array<[String, Object]>} frontier
+ * @param {Object<String,Object>} cache
+ * @return {Array<String>}
+ */
+function missingIds(frontier, cache) {
+	const needed = frontier.flatMap(([id, spec]) => referencedIds(cache[id], spec));
+	return needed.filter((id, i) => !(id in cache) && needed.indexOf(id) === i);
+}
+
+/**
+ * Copy of an entity in which the claims named in the fetch spec hold the
+ * referenced entities (themselves linked) instead of their ids. Nothing is
+ * modified; the cache is only read.
+ *
+ * @memberof module:@citation-js/plugin-wikidata.parsers.response
+ * @param {Object} entity
+ * @param {Object|null} spec
+ * @param {Object<String,Object>} cache
+ * @return {Object}
+ */
+function link(entity, spec, cache) {
+	if (!spec) {
+		return entity;
+	}
+
+	const claims = Object.fromEntries(
+		Object.entries(entity.claims).map(([prop, list]) => [
+			prop,
+			prop in spec ? list.map((claim) => linkClaim(claim, spec[prop], cache)) : list,
+		]),
+	);
+
+	return { ...entity, claims };
+}
+
+function linkClaim(claim, spec, cache) {
+	if (claim.value && claim.value.id) {
+		return claim;
+	}
+
+	const target = cache[claim.value];
+	// a missing target (deleted or redirected entity) leaves the value undefined
+	return { ...claim, value: target && link(target, spec, cache) };
+}
+
+/**
+ * @param {Object} entities
+ * @return {Object<String,Object>} simplified copies of the entities
+ */
 function simplifyEntities(entities) {
 	const simplified = wdk.simplify.entities(entities, SIMPLIFY_OPTS);
-	for (const id in entities) {
-		const claims = entities[id].claims;
-		if (claims.P348) {
-			simplified[id].claims["P348:all"] = wdk.simplify
+
+	return Object.fromEntries(
+		Object.entries(simplified).map(([id, entity]) => {
+			const claims = entities[id].claims;
+			if (!claims.P348) {
+				return [id, entity];
+			}
+
+			const allVersions = wdk.simplify
 				.propertyClaims(claims.P348, {
 					...SIMPLIFY_OPTS,
 					keepNonTruthy: true,
 					keepRank: true,
 				})
 				.filter((claim) => claim.rank !== "deprecated");
-		}
-	}
-	return simplified;
+
+			return [
+				id,
+				{ ...entity, claims: { ...entity.claims, "P348:all": allVersions } },
+			];
+		}),
+	);
 }
 
 /**
- * @typedef {Object} loopState
- * @memberof module:@citation-js/plugin-wikidata.parsers.response
- * @property {Array<String>} needed
- * @property {Array<String>} incomplete
+ * @param {String} response - JSON text of an API response
+ * @return {Object<String,Object>} simplified entities
  */
-
-/**
- * @memberof module:@citation-js/plugin-wikidata.parsers.response
- * @param {Object} entities
- * @param {Object<String,module:@citation-js/core~CSL>} cache
- * @return {module:@citation-js/plugin-wikidata.parsers.response~loopState}
- */
-function initLoopState(entities, cache) {
-	return {
-		needed: completeResponse(cache),
-		incomplete: Object.keys(entities),
-	};
+function parseResponse(response) {
+	return simplifyEntities(JSON.parse(response).entities);
 }
 
 /**
- * @memberof module:@citation-js/plugin-wikidata.parsers.response
- * @param {Array<String>} needed
- * @param {Object<String,module:@citation-js/core~CSL>} cache
+ * @param {Object<String,Object>} cache
+ * @param {Array<String>} ids
  * @return {Array<String>} API URLs
  */
-function filterIdsAndGetUrls(needed, cache) {
-	const shouldFetch = needed.filter(
-		(id, i) => !(id in cache) && needed.indexOf(id) === i,
+function urlsFor(ids, cache) {
+	return getUrls(ids.filter((id) => !(id in cache)));
+}
+
+/**
+ * Link each requested entity with the entities it needs.
+ *
+ * @memberof module:@citation-js/plugin-wikidata.parsers.response
+ * @param {Object} entities - the requested entities
+ * @param {Object<String,Object>} cache - every entity fetched
+ * @return {Object<String,Object>} linked entities by id
+ */
+function finish(entities, cache) {
+	return Object.fromEntries(
+		Object.keys(entities).map((id) => [
+			id,
+			cache[id] && link(cache[id], FETCH_ADDITIONAL, cache),
+		]),
 	);
-	return getUrls(shouldFetch);
-}
-
-/**
- * @memberof module:@citation-js/plugin-wikidata.parsers.response
- * @param {Object} response
- * @param {Object<String,module:@citation-js/core~CSL>} cache
- */
-function addItemsToCache(response, cache) {
-	const { entities } = JSON.parse(response);
-	Object.assign(cache, simplifyEntities(entities));
-}
-
-/**
- * @memberof module:@citation-js/plugin-wikidata.parsers.response
- * @param {module:@citation-js/plugin-wikidata.parsers.response~loopState} state
- * @param {Object<String,module:@citation-js/core~CSL>} cache
- * @return {module:@citation-js/plugin-wikidata.parsers.response~loopState}
- */
-function updateLoopState(state, cache) {
-	return {
-		needed: completeResponse(cache, state.incomplete),
-		incomplete: state.needed,
-	};
-}
-
-/**
- * @memberof module:@citation-js/plugin-wikidata.parsers.response
- * @param {Object} entities
- * @param {Object<String,module:@citation-js/core~CSL>} cache
- * @return {Array<module:@citation-js/core~CSL>}
- */
-function finalizeItems(entities, cache) {
-	return Object.keys(entities).map((id) => cache[id]);
 }
 
 /**
@@ -252,17 +259,17 @@ function finalizeItems(entities, cache) {
  * @return {Object<String,module:@citation-js/core~CSL>}
  */
 export function fillCache(entities) {
-	const cache = simplifyEntities(entities);
-	let state = initLoopState(entities, cache);
+	let cache = simplifyEntities(entities);
+	let frontier = Object.keys(entities).map((id) => [id, FETCH_ADDITIONAL]);
 
-	while (state.needed.length) {
-		const urls = filterIdsAndGetUrls(state.needed, cache);
-		urls.map((url) => addItemsToCache(fetch(url), cache));
-
-		state = updateLoopState(state, cache);
+	while (frontier.length) {
+		const urls = urlsFor(missingIds(frontier, cache), cache);
+		const fetched = urls.map((url) => parseResponse(fetch(url)));
+		cache = Object.assign({}, cache, ...fetched);
+		frontier = descend(frontier, cache);
 	}
 
-	return cache;
+	return finish(entities, cache);
 }
 
 /**
@@ -271,9 +278,8 @@ export function fillCache(entities) {
  * @return {Array<module:@citation-js/core~CSL>}
  */
 export function parse(entities) {
-	const cache = fillCache(entities);
-
-	return finalizeItems(entities, cache);
+	const linked = fillCache(entities);
+	return Object.keys(entities).map((id) => linked[id]);
 }
 
 /**
@@ -282,19 +288,19 @@ export function parse(entities) {
  * @return {Promise<Object<String,module:@citation-js/core~CSL>>}
  */
 export async function fillCacheAsync(entities) {
-	const cache = simplifyEntities(entities);
-	let state = initLoopState(entities, cache);
+	let cache = simplifyEntities(entities);
+	let frontier = Object.keys(entities).map((id) => [id, FETCH_ADDITIONAL]);
 
-	while (state.needed.length) {
-		const urls = filterIdsAndGetUrls(state.needed, cache);
-		await Promise.all(
-			urls.map(async (url) => addItemsToCache(await fetchAsync(url), cache)),
+	while (frontier.length) {
+		const urls = urlsFor(missingIds(frontier, cache), cache);
+		const fetched = await Promise.all(
+			urls.map(async (url) => parseResponse(await fetchAsync(url))),
 		);
-
-		state = updateLoopState(state, cache);
+		cache = Object.assign({}, cache, ...fetched);
+		frontier = descend(frontier, cache);
 	}
 
-	return cache;
+	return finish(entities, cache);
 }
 
 /**
@@ -303,7 +309,6 @@ export async function fillCacheAsync(entities) {
  * @return {Promise<Array<module:@citation-js/core~CSL>>}
  */
 export async function parseAsync(entities) {
-	const cache = await fillCacheAsync(entities);
-
-	return finalizeItems(entities, cache);
+	const linked = await fillCacheAsync(entities);
+	return Object.keys(entities).map((id) => linked[id]);
 }
