@@ -84,33 +84,17 @@ function prepareValue(statement, entity, unknown) {
  * @return {module:@citation-js/core~CSL} The formatted input data
  */
 export function parseEntity(entity) {
-	const data = {
-		id: entity.id,
-		custom: { QID: entity.id },
-		source: "Wikidata",
-	};
-
 	const unknown = new Set(Object.keys(entity.claims));
 
-	for (const prop in props) {
-		const input = prepareValue(props[prop], entity, unknown);
-		if (input) {
-			const output = parseProp(prop, input, entity);
-			if (output) {
-				data[prop] = output;
-			}
-		}
-	}
+	const parsed = (specs) =>
+		Object.entries(specs).flatMap(([prop, spec]) => {
+			const input = prepareValue(spec, entity, unknown);
+			const output = input && parseProp(prop, input, entity);
+			return output ? [[prop, output]] : [];
+		});
 
-	for (const prop in customProps) {
-		const input = prepareValue(customProps[prop], entity, unknown);
-		if (input) {
-			const output = parseProp(prop, input, entity);
-			if (output) {
-				data.custom[prop] = output;
-			}
-		}
-	}
+	const fromProps = Object.fromEntries(parsed(props));
+	const custom = { QID: entity.id, ...Object.fromEntries(parsed(customProps)) };
 
 	for (const prop of unknown) {
 		if (prop in ignoredProps) {
@@ -120,68 +104,71 @@ export function parseEntity(entity) {
 		logger.unmapped("[plugin-wikidata]", "property", prop);
 	}
 
-	if (!data.title) {
-		data.title = getLabel(entity);
-	}
+	return applyHotFixes({
+		id: entity.id,
+		custom,
+		source: "Wikidata",
+		...fromProps,
+		title: fromProps.title || getLabel(entity),
+	});
+}
 
-	// BEGIN: Hot-fix some types
-
+/**
+ * Hot-fix some types. Returns a new object.
+ *
+ * @access private
+ * @memberof module:@citation-js/plugin-wikidata.parsers.entity
+ * @param {module:@citation-js/core~CSL} data
+ * @return {module:@citation-js/core~CSL}
+ */
+function applyHotFixes(data) {
 	// P921 (main subject) is used for review subjects and keywords
-	// if (data.type.slice(0, 6) === "review") {
-	// 	delete data.keyword;
-	// } else {
-	// 	delete data["reviewed-title"];
-	// 	delete data["reviewed-author"];
-	// }
-
-	// console.log(`called in: ${data.type}`);
-	// console.log(data.keyword);
-	// console.log(data["reviewed-title"]);
-	// console.log(data["reviewed-author"]);
-	// console.log(data["hypothesis"]);
+	const dropped = new Set();
 	switch (data.type) {
 		case "keyword":
-			delete data["reviewed-title"];
-			delete data["reviewed-author"];
-			delete data["hypothesis"];
+			["reviewed-title", "reviewed-author", "hypothesis"].forEach((key) =>
+				dropped.add(key),
+			);
 			break;
 		case data["reviewed-title"]:
 		case data["reviewed-author"]:
-			delete data.keyword;
-			delete data["hypothesis"];
+			["keyword", "hypothesis"].forEach((key) => dropped.add(key));
 			break;
 		case data["hypothesis"]:
-			delete data["reviewed-title"];
-			delete data["reviewed-author"];
-			delete data.keyword;
+			["reviewed-title", "reviewed-author", "keyword"].forEach((key) =>
+				dropped.add(key),
+			);
 			break;
-	}
-
-	if (data.recipient) {
-		data.type = "personal_communication";
-	}
-
-	if (data["event-title"]) {
-		data.type = "paper-conference";
 	}
 
 	if (typeof data["part-number"] === "number") {
-		delete data["part-title"];
+		dropped.add("part-title");
 	} else if (typeof data["part-title"] === "string") {
-		delete data["part-number"];
+		dropped.add("part-number");
 	}
 
-	if (data.type !== "chapter" && data["chapter-number"]) {
-		delete data["chapter-number"];
+	// a conference paper beats a personal communication
+	const type = data["event-title"]
+		? "paper-conference"
+		: data.recipient
+			? "personal_communication"
+			: data.type;
+
+	if (type !== "chapter" && data["chapter-number"]) {
+		dropped.add("chapter-number");
 	}
 
-	if (data["original-author"] && !data.author) {
-		data.author = data["original-author"];
-	}
+	const kept = Object.fromEntries(
+		Object.entries(data).filter(([key]) => !dropped.has(key)),
+	);
 
-	// END
-
-	return data;
+	return {
+		...kept,
+		...(type !== data.type && { type }),
+		...(data["original-author"] && !data.author && {
+			author: data["original-author"],
+		}),
+	};
 }
 
 /**

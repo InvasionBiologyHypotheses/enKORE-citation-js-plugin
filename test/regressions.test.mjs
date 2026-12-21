@@ -46,3 +46,26 @@ test("an unparseable author name becomes a literal name (was: reading 'split')",
 	);
 	assert.deepStrictEqual(csl.author, [{ given: "Simone Ravetto", family: "Enri" }]);
 });
+
+const deepFreeze = (value) => {
+	if (value && typeof value === "object") {
+		Object.values(value).forEach(deepFreeze);
+		Object.freeze(value);
+	}
+	return value;
+};
+
+test("input is not modified (frozen input parses, result is a new object)", () => {
+	const input = deepFreeze(
+		work({
+			P1476: [mono("P1476", "Frozen")],
+			P348: [str("P348", "2.0")],
+			P2093: [str("P2093", "Jane Doe")],
+		}),
+	);
+	const [first] = entity.parse(input);
+	const [second] = entity.parse(input);
+	assert.strictEqual(first.title, "Frozen");
+	assert.deepStrictEqual(first, second);
+	assert.notStrictEqual(first, second);
+});
